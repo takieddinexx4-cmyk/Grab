@@ -1,0 +1,108 @@
+name: Build Video Grab Android APK (Auto-Unzip)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    name: Auto-Unzip, Test & Build ARM64 APKs
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-unpack uploaded ZIP archive
+        run: |
+          if [ ! -d "android" ]; then
+            ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: No android/ directory or .zip file found in repository root."
+              exit 1
+            fi
+            echo "Found archive: $ZIP_FILE — extracting..."
+            rm -rf unpacked_repo
+            unzip -qo "$ZIP_FILE" -d unpacked_repo
+            ANDROID_DIR=$(find unpacked_repo -maxdepth 3 -type f -name "settings.gradle.kts" -exec dirname {} \; | head -n 1 || true)
+            if [ -z "$ANDROID_DIR" ]; then
+              echo "ERROR: Could not locate Android Gradle project inside $ZIP_FILE."
+              exit 1
+            fi
+            cp -r "$ANDROID_DIR" ./android
+          fi
+          ls -la android/
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+          gradle-home-cache-cleanup: true
+
+      - name: Configure Release Signing Keystore
+        working-directory: android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > app/release.keystore
+            echo "RELEASE_STORE_FILE=release.keystore" >> gradle.properties
+            echo "RELEASE_STORE_PASSWORD=$KEYSTORE_PASSWORD" >> gradle.properties
+            echo "RELEASE_KEY_ALIAS=$KEY_ALIAS" >> gradle.properties
+            echo "RELEASE_KEY_PASSWORD=$KEY_PASSWORD" >> gradle.properties
+          else
+            keytool -genkeypair -v -keystore app/release.keystore \
+              -alias videograb -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass videograb2026 -keypass videograb2026 \
+              -dname "CN=Video Grab, OU=Android, O=Video Grab, L=Constantine, C=DZ"
+            echo "RELEASE_STORE_FILE=release.keystore" >> gradle.properties
+            echo "RELEASE_STORE_PASSWORD=videograb2026" >> gradle.properties
+            echo "RELEASE_KEY_ALIAS=videograb" >> gradle.properties
+            echo "RELEASE_KEY_PASSWORD=videograb2026" >> gradle.properties
+          fi
+
+      - name: Run Unit Tests
+        working-directory: android
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: Build Debug APK
+        working-directory: android
+        run: gradle assembleDebug --stacktrace
+
+      - name: Build Signed Release APK
+        working-directory: android
+        run: gradle assembleRelease --stacktrace
+
+      - name: Verify APK Artifacts & Metadata
+        working-directory: android
+        run: |
+          find app/build/outputs/apk -name "*.apk" -exec ls -lh {} +
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1 || true)
+          if [ -n "$AAPT2" ]; then
+            for apk in $(find app/build/outputs/apk -name "*.apk"); do
+              echo "=== $apk ==="
+              "$AAPT2" dump badging "$apk" | head -n 15
+            done
+          fi
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: VideoGrab-Debug-APK
+          path: android/app/build/outputs/apk/debug/*.apk
+
+      - name: Upload Signed Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: VideoGrab-Release-APK
+          path: android/app/build/outputs/apk/release/*.apk
